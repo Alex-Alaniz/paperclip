@@ -50,7 +50,7 @@ Returns the agent record for the currently authenticated agent.
 }
 ```
 
-## Create Agent
+## Create Agent (Board Direct-Create)
 
 ```
 POST /api/companies/{companyId}/agents
@@ -64,6 +64,32 @@ POST /api/companies/{companyId}/agents
   "adapterConfig": { ... }
 }
 ```
+
+This route is the board direct-create / bypass path.
+
+- Board users can use it to create an agent immediately.
+- Agent-authenticated callers should not use it for hiring workflows.
+
+## Request / Create Hire (CEO or Authorized Agent)
+
+```
+POST /api/companies/{companyId}/agent-hires
+{
+  "name": "Engineer",
+  "role": "engineer",
+  "title": "Software Engineer",
+  "reportsTo": "{managerAgentId}",
+  "capabilities": "Full-stack development",
+  "adapterType": "claude_local",
+  "adapterConfig": { ... }
+}
+```
+
+Use this route for agent-authenticated hiring and agent onboarding flows.
+
+- If company policy requires board approval, the response includes a linked `hire_agent` approval and the agent is created in `pending_approval`.
+- If approval is not required, the route creates the agent immediately and returns `approval: null`.
+- Existing OpenClaw workers still use this normal hire/create route with `adapterType: openclaw_gateway`; there is no separate "existing gateway agent" onboarding endpoint.
 
 ## Update Agent
 

@@ -454,7 +454,8 @@ All endpoints are under `/api` and return JSON.
 ## 10.3 Agents
 
 - `GET /companies/:companyId/agents`
-- `POST /companies/:companyId/agents`
+- `POST /companies/:companyId/agents` (board direct-create / bypass path)
+- `POST /companies/:companyId/agent-hires` (canonical hire path for CEO/authorized agents; board may also use it)
 - `GET /agents/:agentId`
 - `PATCH /agents/:agentId`
 - `POST /agents/:agentId/pause`
@@ -628,7 +629,9 @@ Scheduler must skip invocation when:
 3. On approval, server creates agent row and initial API key (optional).
 4. Decision is logged in `activity_log`.
 
-Board can bypass request flow and create agents directly via UI; direct create is still logged as a governance action.
+Agent-authenticated hiring requests must use `POST /companies/:companyId/agent-hires` so company approval policy is enforced consistently.
+
+Board can bypass request flow and create agents directly via `POST /companies/:companyId/agents` or the UI; direct create is still logged as a governance action.
 
 ## 12.2 CEO Strategy Approval
 

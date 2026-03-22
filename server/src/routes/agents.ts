@@ -903,10 +903,12 @@ export function agentRoutes(db: Db) {
 
   router.post("/companies/:companyId/agents", validate(createAgentSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
+    const actorAgent = await assertCanCreateAgentsForCompany(req, companyId);
 
-    if (req.actor.type === "agent") {
-      assertBoard(req);
+    if (actorAgent) {
+      throw forbidden(
+        "Agent-authenticated hires must use POST /api/companies/:companyId/agent-hires. Direct /agents creation is reserved for board users.",
+      );
     }
 
     const requestedAdapterConfig = applyCreateDefaultsByAdapterType(
