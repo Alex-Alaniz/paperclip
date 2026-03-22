@@ -120,6 +120,7 @@ const openclawGatewayAdapter: ServerAdapterModule = {
   testEnvironment: openclawGatewayTestEnvironment,
   models: openclawGatewayModels,
   supportsLocalAgentJwt: false,
+  supportsPaperclipApiJwt: true,
   agentConfigurationDoc: openclawGatewayAgentConfigurationDoc,
 };
 

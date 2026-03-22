@@ -40,6 +40,7 @@ Request behavior fields:
 Session routing fields:
 - sessionKeyStrategy (string, optional): issue (default), fixed, or run
 - sessionKey (string, optional): fixed session key when strategy=fixed (default paperclip)
+- gatewayCode (string, optional): gateway routing code such as dev or infra; when present it scopes the resolved session key
 
 Standard outbound payload additions:
 - paperclip (object): standardized Paperclip context added to every gateway agent request
@@ -51,4 +52,5 @@ Standard result metadata supported:
 - meta.runtimeServices (array, optional): normalized adapter-managed runtime service reports
 - meta.previewUrl (string, optional): shorthand single preview URL
 - meta.previewUrls (string[], optional): shorthand multiple preview URLs
+- sessionParams / resultJson: include gatewayCode, gatewayProfile, gatewayPort, provider, model, authProfileId, fallbackDepth, fallbackReason, queueWaitMs, cooldownReason, sessionKey, runId, and companyId when the gateway reports them
 `;

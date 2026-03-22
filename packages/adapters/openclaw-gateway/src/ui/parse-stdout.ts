@@ -51,6 +51,13 @@ function parseAgentEventLine(line: string, ts: string): TranscriptEntry[] {
     }
   }
 
+  if (stream === "terminal") {
+    const terminalEvent = asString(data?.terminalEvent) || asString(data?.event) || asString(data?.code);
+    const message = asString(data?.error) || asString(data?.message) || asString(data?.reason);
+    const text = [terminalEvent, message].filter(Boolean).join(": ");
+    return text ? [{ kind: "system", ts, text }] : [];
+  }
+
   return [];
 }
 

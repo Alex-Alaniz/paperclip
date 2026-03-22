@@ -5,6 +5,7 @@ import type {
 } from "@paperclipai/adapter-utils";
 import { asNumber, asString, buildPaperclipEnv, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import crypto, { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
 
 type SessionKeyStrategy = "fixed" | "issue" | "run";
@@ -20,6 +21,22 @@ type WakePayload = {
   approvalId: string | null;
   approvalStatus: string | null;
   issueIds: string[];
+};
+
+type OpenClawRunMetadata = {
+  gatewayCode: string | null;
+  gatewayProfile: string | null;
+  gatewayPort: number | null;
+  provider: string | null;
+  model: string | null;
+  authProfileId: string | null;
+  fallbackDepth: number | null;
+  fallbackReason: string | null;
+  queueWaitMs: number | null;
+  cooldownReason: string | null;
+  sessionKey: string | null;
+  runId: string | null;
+  companyId: string | null;
 };
 
 type GatewayDeviceIdentity = {
@@ -64,6 +81,8 @@ type PendingRequest = {
 type GatewayResponseError = Error & {
   gatewayCode?: string;
   gatewayDetails?: Record<string, unknown>;
+  gatewayCloseCode?: number;
+  gatewayCloseReason?: string;
 };
 
 type GatewayClientOptions = {
@@ -87,8 +106,10 @@ const DEFAULT_ROLE = "operator";
 
 const SENSITIVE_LOG_KEY_PATTERN =
   /(^|[_-])(auth|authorization|token|secret|password|api[_-]?key|private[_-]?key)([_-]|$)|^x-openclaw-(auth|token)$/i;
+const JWT_VALUE_RE = /\b[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?\b/g;
 
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const GATEWAY_RESTART_RETRY_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000, 45_000] as const;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
@@ -106,6 +127,17 @@ function parseOptionalPositiveInteger(value: unknown): number | null {
   if (typeof value === "string" && value.trim().length > 0) {
     const parsed = Number.parseInt(value.trim(), 10);
     if (Number.isFinite(parsed)) return Math.max(1, Math.floor(parsed));
+  }
+  return null;
+}
+
+function parseOptionalNonNegativeInteger(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.max(0, Math.floor(value));
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Number.parseInt(value.trim(), 10);
+    if (Number.isFinite(parsed)) return Math.max(0, Math.floor(parsed));
   }
   return null;
 }
@@ -131,11 +163,38 @@ function resolveSessionKey(input: {
   configuredSessionKey: string | null;
   runId: string;
   issueId: string | null;
+  agentId?: string | null;
+  gatewayCode?: string | null;
 }): string {
   const fallback = input.configuredSessionKey ?? "paperclip";
-  if (input.strategy === "run") return `paperclip:run:${input.runId}`;
-  if (input.strategy === "issue" && input.issueId) return `paperclip:issue:${input.issueId}`;
-  return fallback;
+  const gatewayScope = nonEmpty(input.gatewayCode);
+  const scopedPrefix = gatewayScope ? `gateway:${gatewayScope}:` : "";
+  // Session keys MUST use the "agent:{agentId}:{rest}" format so the OpenClaw
+  // gateway can resolve which agent owns the session. Without this prefix,
+  // resolveAgentIdFromSessionKey falls back to DEFAULT_AGENT_ID ("main") and
+  // rejects the request when agentId != "main".
+  const agentId = nonEmpty(input.agentId) ?? "main";
+  if (input.strategy === "run") return `agent:${agentId}:${scopedPrefix}paperclip:run:${input.runId}`;
+  if (input.strategy === "issue" && input.issueId) {
+    return `agent:${agentId}:${scopedPrefix}paperclip:issue:${input.issueId}`;
+  }
+  return `agent:${agentId}:${scopedPrefix}${fallback}`;
+}
+
+function resolveAgentIdFromSessionKey(sessionKey: string): string {
+  const normalized = nonEmpty(sessionKey) ?? "";
+  if (!normalized.startsWith("agent:")) return "main";
+  const remainder = normalized.slice("agent:".length);
+  const separatorIndex = remainder.indexOf(":");
+  if (separatorIndex <= 0) return "main";
+  return remainder.slice(0, separatorIndex);
+}
+
+function validateAgentRouting(sessionKey: string, requestedAgentId: string | null): string | null {
+  const sessionAgentId = resolveAgentIdFromSessionKey(sessionKey);
+  const resolvedRequestedAgentId = nonEmpty(requestedAgentId) ?? "main";
+  if (resolvedRequestedAgentId === sessionAgentId) return null;
+  return `OpenClaw gateway session key routes to agent "${sessionAgentId}" but outbound request targets agent "${resolvedRequestedAgentId}"`;
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -240,6 +299,10 @@ function redactSecretForLog(value: string): string {
   return `[redacted len=${value.length} sha256=${sha256Prefix(value)}]`;
 }
 
+function redactSecretsInStringForLog(value: string): string {
+  return value.replaceAll(JWT_VALUE_RE, (match) => redactSecretForLog(match));
+}
+
 function truncateForLog(value: string, maxChars = 320): string {
   if (value.length <= maxChars) return value;
   return `${value.slice(0, maxChars)}... [truncated ${value.length - maxChars} chars]`;
@@ -249,7 +312,7 @@ function redactForLog(value: unknown, keyPath: string[] = [], depth = 0): unknow
   const currentKey = keyPath[keyPath.length - 1] ?? "";
   if (typeof value === "string") {
     if (isSensitiveLogKey(currentKey)) return redactSecretForLog(value);
-    return truncateForLog(value);
+    return truncateForLog(redactSecretsInStringForLog(value));
   }
   if (typeof value === "number" || typeof value === "boolean" || value == null) {
     return value;
@@ -315,6 +378,7 @@ function resolvePaperclipApiUrlOverride(value: unknown): string | null {
 
 function buildPaperclipEnvForWake(ctx: AdapterExecutionContext, wakePayload: WakePayload): Record<string, string> {
   const paperclipApiUrlOverride = resolvePaperclipApiUrlOverride(ctx.config.paperclipApiUrl);
+  const gatewayCode = nonEmpty(ctx.config.gatewayCode);
   const paperclipEnv: Record<string, string> = {
     ...buildPaperclipEnv(ctx.agent),
     PAPERCLIP_RUN_ID: ctx.runId,
@@ -323,6 +387,11 @@ function buildPaperclipEnvForWake(ctx: AdapterExecutionContext, wakePayload: Wak
   if (paperclipApiUrlOverride) {
     paperclipEnv.PAPERCLIP_API_URL = paperclipApiUrlOverride;
   }
+  const paperclipApiAuthToken = nonEmpty(ctx.paperclipApiAuthToken);
+  if (paperclipApiAuthToken) {
+    paperclipEnv.PAPERCLIP_API_KEY = paperclipApiAuthToken;
+  }
+  if (gatewayCode) paperclipEnv.PAPERCLIP_GATEWAY_CODE = gatewayCode;
   if (wakePayload.taskId) paperclipEnv.PAPERCLIP_TASK_ID = wakePayload.taskId;
   if (wakePayload.wakeReason) paperclipEnv.PAPERCLIP_WAKE_REASON = wakePayload.wakeReason;
   if (wakePayload.wakeCommentId) paperclipEnv.PAPERCLIP_WAKE_COMMENT_ID = wakePayload.wakeCommentId;
@@ -341,7 +410,9 @@ function buildWakeText(payload: WakePayload, paperclipEnv: Record<string, string
     "PAPERCLIP_RUN_ID",
     "PAPERCLIP_AGENT_ID",
     "PAPERCLIP_COMPANY_ID",
+    "PAPERCLIP_GATEWAY_CODE",
     "PAPERCLIP_API_URL",
+    "PAPERCLIP_API_KEY",
     "PAPERCLIP_TASK_ID",
     "PAPERCLIP_WAKE_REASON",
     "PAPERCLIP_WAKE_COMMENT_ID",
@@ -359,6 +430,7 @@ function buildWakeText(payload: WakePayload, paperclipEnv: Record<string, string
 
   const issueIdHint = payload.taskId ?? payload.issueId ?? "";
   const apiBaseHint = paperclipEnv.PAPERCLIP_API_URL ?? "<set PAPERCLIP_API_URL>";
+  const hasRunScopedPaperclipApiKey = typeof paperclipEnv.PAPERCLIP_API_KEY === "string" && paperclipEnv.PAPERCLIP_API_KEY.length > 0;
 
   const lines = [
     "Paperclip wake event for a cloud adapter.",
@@ -367,9 +439,6 @@ function buildWakeText(payload: WakePayload, paperclipEnv: Record<string, string
     "",
     "Set these values in your run context:",
     ...envLines,
-    `PAPERCLIP_API_KEY=<token from ${claimedApiKeyPath}>`,
-    "",
-    `Load PAPERCLIP_API_KEY from ${claimedApiKeyPath} (the token you saved after claim-api-key).`,
     "",
     `api_base=${apiBaseHint}`,
     `task_id=${payload.taskId ?? ""}`,
@@ -379,6 +448,18 @@ function buildWakeText(payload: WakePayload, paperclipEnv: Record<string, string
     `approval_id=${payload.approvalId ?? ""}`,
     `approval_status=${payload.approvalStatus ?? ""}`,
     `linked_issue_ids=${payload.issueIds.join(",")}`,
+    "",
+    ...(hasRunScopedPaperclipApiKey
+      ? [
+          "Auth rules:",
+          "- PAPERCLIP_API_KEY is already provided above as a short-lived token for this run.",
+          `- Do NOT load ${claimedApiKeyPath} or any shared claimed API key file for this run.`,
+        ]
+      : [
+          "Auth rules:",
+          `- Set PAPERCLIP_API_KEY from ${claimedApiKeyPath} if your operator has not provided a run-scoped token.`,
+          `- Load PAPERCLIP_API_KEY from ${claimedApiKeyPath} (the token you saved after claim-api-key).`,
+        ]),
     "",
     "HTTP rules:",
     "- Use Authorization: Bearer $PAPERCLIP_API_KEY on every API call.",
@@ -423,6 +504,7 @@ function buildStandardPaperclipPayload(
 ): Record<string, unknown> {
   const templatePaperclip = parseObject(payloadTemplate.paperclip);
   const workspace = asRecord(ctx.context.paperclipWorkspace);
+  const gatewayCode = nonEmpty(ctx.config.gatewayCode);
   const workspaces = Array.isArray(ctx.context.paperclipWorkspaces)
     ? ctx.context.paperclipWorkspaces.filter((entry): entry is Record<string, unknown> => Boolean(asRecord(entry)))
     : [];
@@ -446,6 +528,8 @@ function buildStandardPaperclipPayload(
     approvalId: wakePayload.approvalId,
     approvalStatus: wakePayload.approvalStatus,
     apiUrl: paperclipEnv.PAPERCLIP_API_URL ?? null,
+    apiKey: paperclipEnv.PAPERCLIP_API_KEY ?? null,
+    gatewayCode,
   };
 
   if (workspace) {
@@ -465,6 +549,220 @@ function buildStandardPaperclipPayload(
     ...templatePaperclip,
     ...standardPaperclip,
   };
+}
+
+function collectRecordCandidates(...records: Array<Record<string, unknown> | null | undefined>): Record<string, unknown>[] {
+  return records.filter((record): record is Record<string, unknown> => Boolean(record));
+}
+
+function pickString(records: Record<string, unknown>[], key: string): string | null {
+  for (const record of records) {
+    const value = nonEmpty(record[key]);
+    if (value) return value;
+  }
+  return null;
+}
+
+function pickNumber(
+  records: Record<string, unknown>[],
+  key: string,
+  parser: (value: unknown) => number | null,
+): number | null {
+  for (const record of records) {
+    const value = parser(record[key]);
+    if (value != null) return value;
+  }
+  return null;
+}
+
+function enrichResultJson(
+  payload: Record<string, unknown> | null,
+  metadata: OpenClawRunMetadata,
+): Record<string, unknown> {
+  return {
+    ...(payload ?? {}),
+    gatewayCode: metadata.gatewayCode,
+    gatewayProfile: metadata.gatewayProfile,
+    gatewayPort: metadata.gatewayPort,
+    provider: metadata.provider,
+    model: metadata.model,
+    authProfileId: metadata.authProfileId,
+    fallbackDepth: metadata.fallbackDepth,
+    fallbackReason: metadata.fallbackReason,
+    queueWaitMs: metadata.queueWaitMs,
+    cooldownReason: metadata.cooldownReason,
+    sessionKey: metadata.sessionKey,
+    runId: metadata.runId,
+    companyId: metadata.companyId,
+  };
+}
+
+function extractOpenClawRunMetadata(input: {
+  ctx: AdapterExecutionContext;
+  gatewayCode: string | null;
+  sessionKey: string;
+  acceptedPayload: Record<string, unknown> | null;
+  latestPayload: Record<string, unknown> | null;
+  gatewayPort: number | null;
+}): OpenClawRunMetadata {
+  const acceptedResult = asRecord(input.acceptedPayload?.result);
+  const latestResult = asRecord(input.latestPayload?.result);
+  const acceptedMeta = asRecord(acceptedResult?.meta) ?? asRecord(input.acceptedPayload?.meta);
+  const latestMeta = asRecord(latestResult?.meta) ?? asRecord(input.latestPayload?.meta);
+  const mergedMeta = {
+    ...(acceptedMeta ?? {}),
+    ...(latestMeta ?? {}),
+  };
+
+  const sources = collectRecordCandidates(
+    mergedMeta,
+    asRecord(mergedMeta.agentMeta),
+    asRecord(mergedMeta.gateway),
+    asRecord(mergedMeta.run),
+    asRecord(mergedMeta.session),
+    asRecord(mergedMeta.metadata),
+    acceptedMeta,
+    latestMeta,
+    acceptedResult,
+    latestResult,
+    input.acceptedPayload,
+    input.latestPayload,
+  );
+
+  return {
+    gatewayCode: nonEmpty(input.gatewayCode) ?? pickString(sources, "gatewayCode"),
+    gatewayProfile: pickString(sources, "gatewayProfile"),
+    gatewayPort: pickNumber(sources, "gatewayPort", parseOptionalPositiveInteger) ?? input.gatewayPort,
+    provider: pickString(sources, "provider") ?? "openclaw",
+    model: pickString(sources, "model"),
+    authProfileId: pickString(sources, "authProfileId"),
+    fallbackDepth: pickNumber(sources, "fallbackDepth", parseOptionalNonNegativeInteger),
+    fallbackReason: pickString(sources, "fallbackReason"),
+    queueWaitMs: pickNumber(sources, "queueWaitMs", parseOptionalNonNegativeInteger),
+    cooldownReason: pickString(sources, "cooldownReason"),
+    sessionKey: nonEmpty(input.sessionKey),
+    runId: nonEmpty(pickString(sources, "runId")) ?? input.ctx.runId,
+    companyId: nonEmpty(pickString(sources, "companyId")) ?? input.ctx.agent.companyId,
+  };
+}
+
+async function emitTerminalEvent(
+  ctx: AdapterExecutionContext,
+  runId: string,
+  terminalEvent: string,
+  data: Record<string, unknown>,
+): Promise<void> {
+  await ctx.onLog(
+    "stdout",
+    `[openclaw-gateway:event] run=${runId} stream=terminal data=${stringifyForLog(
+      {
+        terminalEvent,
+        ...data,
+      },
+      8_000,
+    )}\n`,
+  );
+}
+
+function parseGatewayCloseCode(message: string): number | null {
+  const match = message.match(/gateway closed(?: before open)? \((\d+)\)/i);
+  if (!match) return null;
+  const parsed = Number.parseInt(match[1] ?? "", 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function extractRetryMessageFromPayload(payload: Record<string, unknown> | null): string | null {
+  if (!payload) return null;
+  const records = collectRecordCandidates(
+    payload,
+    asRecord(payload.result),
+    asRecord(payload.meta),
+    asRecord(payload.error),
+    asRecord(payload.details),
+  );
+
+  for (const record of records) {
+    const message =
+      nonEmpty(record.error) ??
+      nonEmpty(record.summary) ??
+      nonEmpty(record.message) ??
+      nonEmpty(record.reason);
+    if (message) return message;
+  }
+
+  return null;
+}
+
+function isGatewayRestartDrainingFailure(message: string, payload: Record<string, unknown> | null, err?: unknown): boolean {
+  const lower = message.toLowerCase();
+  if (
+    lower.includes("gatewaydrainingerror") ||
+    lower.includes("gateway is draining for restart") ||
+    (lower.includes("draining") && lower.includes("restart"))
+  ) {
+    return true;
+  }
+
+  const payloadMessage = extractRetryMessageFromPayload(payload)?.toLowerCase() ?? "";
+  if (
+    payloadMessage.includes("gatewaydrainingerror") ||
+    payloadMessage.includes("gateway is draining for restart") ||
+    (payloadMessage.includes("draining") && payloadMessage.includes("restart"))
+  ) {
+    return true;
+  }
+
+  const gatewayCode = (err as GatewayResponseError | undefined)?.gatewayCode?.toLowerCase() ?? "";
+  return gatewayCode === "unavailable" && (lower.includes("restart") || payloadMessage.includes("restart"));
+}
+
+function isGatewayRestartClose(message: string, err?: unknown): boolean {
+  const lower = message.toLowerCase();
+  const closeCode =
+    (err as GatewayResponseError | undefined)?.gatewayCloseCode ?? parseGatewayCloseCode(message);
+  const closeReason = ((err as GatewayResponseError | undefined)?.gatewayCloseReason ?? "").toLowerCase();
+  return closeCode === 1012 || lower.includes("service restart") || closeReason.includes("service restart");
+}
+
+function isGatewayRestartTcpFailure(message: string): boolean {
+  const lower = message.toLowerCase();
+  return lower.includes("econnrefused") || lower.includes("econnreset");
+}
+
+function getGatewayRestartRetryReason(input: {
+  message: string;
+  payload?: Record<string, unknown> | null;
+  err?: unknown;
+  restartWindowActive: boolean;
+}): string | null {
+  if (isGatewayRestartDrainingFailure(input.message, input.payload ?? null, input.err)) {
+    return "gateway draining for restart";
+  }
+  if (isGatewayRestartClose(input.message, input.err)) {
+    return "gateway restart close";
+  }
+  if (isGatewayRestartTcpFailure(input.message) && input.restartWindowActive) {
+    return "gateway restart reconnect";
+  }
+  return null;
+}
+
+function formatRetryDelay(delayMs: number): string {
+  return delayMs % 1_000 === 0 ? `${delayMs / 1_000}s` : `${delayMs}ms`;
+}
+
+async function waitForGatewayRestartRetry(
+  ctx: AdapterExecutionContext,
+  retryNumber: number,
+  reason: string,
+  message: string,
+): Promise<void> {
+  const delayMs = GATEWAY_RESTART_RETRY_BACKOFF_MS[retryNumber];
+  await ctx.onLog(
+    "stdout",
+    `[openclaw-gateway] transient gateway restart failure (${reason}); retry ${retryNumber + 1}/${GATEWAY_RESTART_RETRY_BACKOFF_MS.length} in ${formatRetryDelay(delayMs)}: ${message}\n`,
+  );
+  await delay(delayMs);
 }
 
 function normalizeUrl(input: string): URL | null {
@@ -605,6 +903,10 @@ class GatewayWsClient {
       this.resolveChallenge = resolve;
       this.rejectChallenge = reject;
     });
+    // Socket failures can race with connect() failing before challengePromise is
+    // awaited. Attach a no-op handler so those orphaned rejections do not
+    // surface as global unhandledRejection noise.
+    void this.challengePromise.catch(() => {});
   }
 
   async connect(
@@ -624,7 +926,13 @@ class GatewayWsClient {
 
     ws.on("close", (code, reason) => {
       const reasonText = rawDataToString(reason);
-      const err = new Error(`gateway closed (${code}): ${reasonText}`);
+      const err = new Error(`gateway closed (${code}): ${reasonText}`) as GatewayResponseError;
+      err.gatewayCloseCode = code;
+      err.gatewayCloseReason = reasonText;
+      // failPending/rejectChallenge call Promise reject callbacks (async
+      // microtasks) — they don't throw synchronously. Unhandled rejections
+      // from orphaned promises are caught by the global
+      // process.on("unhandledRejection") handler in server/src/index.ts.
       this.failPending(err);
       this.rejectChallenge(err);
     });
@@ -646,7 +954,10 @@ class GatewayWsClient {
         };
         const onClose = (code: number, reason: Buffer) => {
           cleanup();
-          reject(new Error(`gateway closed before open (${code}): ${rawDataToString(reason)}`));
+          const err = new Error(`gateway closed before open (${code}): ${rawDataToString(reason)}`) as GatewayResponseError;
+          err.gatewayCloseCode = code;
+          err.gatewayCloseReason = rawDataToString(reason);
+          reject(err);
         };
         const cleanup = () => {
           ws.off("open", onOpen);
@@ -1053,14 +1364,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const wakePayload = buildWakePayload(ctx);
   const paperclipEnv = buildPaperclipEnvForWake(ctx, wakePayload);
   const wakeText = buildWakeText(wakePayload, paperclipEnv);
+  const gatewayCode = nonEmpty(ctx.config.gatewayCode);
+  const gatewayPort = parsedUrl.port ? Number(parsedUrl.port) : null;
 
   const sessionKeyStrategy = normalizeSessionKeyStrategy(ctx.config.sessionKeyStrategy);
   const configuredSessionKey = nonEmpty(ctx.config.sessionKey);
+  const configuredAgentIdForSession = nonEmpty(ctx.config.agentId);
+  const payloadTemplateAgentId = nonEmpty(payloadTemplate.agentId);
   const sessionKey = resolveSessionKey({
     strategy: sessionKeyStrategy,
     configuredSessionKey,
     runId: ctx.runId,
     issueId: wakePayload.issueId,
+    agentId: configuredAgentIdForSession ?? payloadTemplateAgentId,
+    gatewayCode,
   });
 
   const templateMessage = nonEmpty(payloadTemplate.message) ?? nonEmpty(payloadTemplate.text);
@@ -1072,8 +1389,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     message,
     sessionKey,
     idempotencyKey: ctx.runId,
+    paperclip: paperclipPayload,
   };
   delete agentParams.text;
+  if (gatewayCode) agentParams.gatewayCode = gatewayCode;
 
   const configuredAgentId = nonEmpty(ctx.config.agentId);
   if (configuredAgentId && !nonEmpty(agentParams.agentId)) {
@@ -1082,6 +1401,30 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   if (typeof agentParams.timeout !== "number") {
     agentParams.timeout = waitTimeoutMs;
+  }
+
+  const routingError = validateAgentRouting(sessionKey, nonEmpty(agentParams.agentId));
+  if (routingError) {
+    await ctx.onLog("stderr", `[openclaw-gateway] request failed: ${routingError}\n`);
+    const runMetadata = extractOpenClawRunMetadata({
+      ctx,
+      gatewayCode,
+      sessionKey,
+      acceptedPayload: null,
+      latestPayload: null,
+      gatewayPort,
+    });
+    return {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorMessage: routingError,
+      errorCode: "openclaw_gateway_session_key_agent_mismatch",
+      sessionId: sessionKey,
+      sessionParams: runMetadata,
+      sessionDisplayId: sessionKey,
+      resultJson: enrichResultJson(null, runMetadata),
+    };
   }
 
   if (ctx.onMeta) {
@@ -1119,6 +1462,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const autoPairOnFirstConnect = parseBoolean(ctx.config.autoPairOnFirstConnect, true);
   let autoPairAttempted = false;
   let latestResultPayload: unknown = null;
+  let gatewayRestartRetryCount = 0;
+  let restartWindowActive = false;
+  let sawSuccessfulGatewayConnect = false;
 
   while (true) {
     const trackedRunIds = new Set<string>([ctx.runId]);
@@ -1129,6 +1475,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const onEvent = async (frame: GatewayEventFrame) => {
       if (frame.event !== "agent") {
         if (frame.event === "shutdown") {
+          restartWindowActive = true;
           await ctx.onLog(
             "stdout",
             `[openclaw-gateway] gateway shutdown notice: ${stringifyForLog(frame.payload ?? {}, 2_000)}\n`,
@@ -1246,6 +1593,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         "stdout",
         `[openclaw-gateway] connected protocol=${asNumber(asRecord(hello)?.protocol, PROTOCOL_VERSION)}\n`,
       );
+      sawSuccessfulGatewayConnect = true;
 
       const acceptedPayload = await client.request<Record<string, unknown>>("agent", agentParams, {
         timeoutMs: connectTimeoutMs,
@@ -1264,14 +1612,52 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
       if (acceptedStatus === "error") {
         const errorMessage =
-          nonEmpty(acceptedPayload?.summary) ?? lifecycleError ?? "OpenClaw gateway agent request failed";
+          extractRetryMessageFromPayload(acceptedPayload) ??
+          lifecycleError ??
+          "OpenClaw gateway agent request failed";
+        const retryReason =
+          gatewayRestartRetryCount < GATEWAY_RESTART_RETRY_BACKOFF_MS.length
+            ? getGatewayRestartRetryReason({
+                message: errorMessage,
+                payload: acceptedPayload,
+                restartWindowActive: restartWindowActive || sawSuccessfulGatewayConnect,
+              })
+            : null;
+        if (retryReason) {
+          restartWindowActive = true;
+          await waitForGatewayRestartRetry(ctx, gatewayRestartRetryCount, retryReason, errorMessage);
+          gatewayRestartRetryCount += 1;
+          continue;
+        }
+        const runMetadata = extractOpenClawRunMetadata({
+          ctx,
+          gatewayCode,
+          sessionKey,
+          acceptedPayload,
+          latestPayload: acceptedPayload,
+          gatewayPort,
+        });
+        await emitTerminalEvent(ctx, acceptedRunId, "openclaw_gateway_agent_error", {
+          status: acceptedStatus,
+          summary: nonEmpty(acceptedPayload?.summary),
+          metadata: runMetadata,
+        });
         return {
           exitCode: 1,
           signal: null,
           timedOut: false,
           errorMessage,
           errorCode: "openclaw_gateway_agent_error",
-          resultJson: acceptedPayload,
+          errorMeta: {
+            terminalEvent: "openclaw_gateway_agent_error",
+            ...runMetadata,
+          },
+          sessionId: runMetadata.sessionKey,
+          sessionParams: runMetadata,
+          sessionDisplayId: runMetadata.sessionKey,
+          provider: runMetadata.provider ?? "openclaw",
+          ...(runMetadata.model ? { model: runMetadata.model } : {}),
+          resultJson: enrichResultJson(acceptedPayload, runMetadata),
         };
       }
 
@@ -1285,39 +1671,106 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         latestResultPayload = waitPayload;
 
         const waitStatus = nonEmpty(waitPayload?.status)?.toLowerCase() ?? "";
+        const runMetadata = extractOpenClawRunMetadata({
+          ctx,
+          gatewayCode,
+          sessionKey,
+          acceptedPayload,
+          latestPayload: waitPayload,
+          gatewayPort,
+        });
         if (waitStatus === "timeout") {
+          await emitTerminalEvent(ctx, acceptedRunId, "openclaw_gateway_wait_timeout", {
+            status: waitStatus,
+            timeoutMs: waitTimeoutMs,
+            metadata: runMetadata,
+          });
           return {
             exitCode: 1,
             signal: null,
             timedOut: true,
             errorMessage: `OpenClaw gateway run timed out after ${waitTimeoutMs}ms`,
             errorCode: "openclaw_gateway_wait_timeout",
-            resultJson: waitPayload,
+            errorMeta: {
+              terminalEvent: "openclaw_gateway_wait_timeout",
+              timeoutMs: waitTimeoutMs,
+              ...runMetadata,
+            },
+            sessionId: runMetadata.sessionKey,
+            sessionParams: runMetadata,
+            sessionDisplayId: runMetadata.sessionKey,
+            provider: runMetadata.provider ?? "openclaw",
+            ...(runMetadata.model ? { model: runMetadata.model } : {}),
+            resultJson: enrichResultJson(waitPayload, runMetadata),
           };
         }
 
         if (waitStatus === "error") {
+          const waitErrorMessage =
+            extractRetryMessageFromPayload(waitPayload) ??
+            lifecycleError ??
+            "OpenClaw gateway run failed";
+          const retryReason =
+            gatewayRestartRetryCount < GATEWAY_RESTART_RETRY_BACKOFF_MS.length
+              ? getGatewayRestartRetryReason({
+                  message: waitErrorMessage,
+                  payload: waitPayload,
+                  restartWindowActive: restartWindowActive || sawSuccessfulGatewayConnect,
+                })
+              : null;
+          if (retryReason) {
+            restartWindowActive = true;
+            await waitForGatewayRestartRetry(ctx, gatewayRestartRetryCount, retryReason, waitErrorMessage);
+            gatewayRestartRetryCount += 1;
+            continue;
+          }
+          await emitTerminalEvent(ctx, acceptedRunId, "openclaw_gateway_wait_error", {
+            status: waitStatus,
+            error: nonEmpty(waitPayload?.error) ?? lifecycleError,
+            metadata: runMetadata,
+          });
           return {
             exitCode: 1,
             signal: null,
             timedOut: false,
-            errorMessage:
-              nonEmpty(waitPayload?.error) ??
-              lifecycleError ??
-              "OpenClaw gateway run failed",
+            errorMessage: waitErrorMessage,
             errorCode: "openclaw_gateway_wait_error",
-            resultJson: waitPayload,
+            errorMeta: {
+              terminalEvent: "openclaw_gateway_wait_error",
+              error: nonEmpty(waitPayload?.error) ?? lifecycleError,
+              ...runMetadata,
+            },
+            sessionId: runMetadata.sessionKey,
+            sessionParams: runMetadata,
+            sessionDisplayId: runMetadata.sessionKey,
+            provider: runMetadata.provider ?? "openclaw",
+            ...(runMetadata.model ? { model: runMetadata.model } : {}),
+            resultJson: enrichResultJson(waitPayload, runMetadata),
           };
         }
 
         if (waitStatus && waitStatus !== "ok") {
+          await emitTerminalEvent(ctx, acceptedRunId, "openclaw_gateway_wait_status_unexpected", {
+            status: waitStatus,
+            metadata: runMetadata,
+          });
           return {
             exitCode: 1,
             signal: null,
             timedOut: false,
             errorMessage: `Unexpected OpenClaw gateway agent.wait status: ${waitStatus}`,
             errorCode: "openclaw_gateway_wait_status_unexpected",
-            resultJson: waitPayload,
+            errorMeta: {
+              terminalEvent: "openclaw_gateway_wait_status_unexpected",
+              status: waitStatus,
+              ...runMetadata,
+            },
+            sessionId: runMetadata.sessionKey,
+            sessionParams: runMetadata,
+            sessionDisplayId: runMetadata.sessionKey,
+            provider: runMetadata.provider ?? "openclaw",
+            ...(runMetadata.model ? { model: runMetadata.model } : {}),
+            resultJson: enrichResultJson(waitPayload, runMetadata),
           };
         }
       }
@@ -1348,6 +1801,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const provider = nonEmpty(agentMeta?.provider) ?? nonEmpty(mergedMeta.provider) ?? "openclaw";
       const model = nonEmpty(agentMeta?.model) ?? nonEmpty(mergedMeta.model) ?? null;
       const costUsd = asNumber(agentMeta?.costUsd ?? mergedMeta.costUsd, 0);
+      const runMetadata = extractOpenClawRunMetadata({
+        ctx,
+        gatewayCode,
+        sessionKey,
+        acceptedPayload,
+        latestPayload: latestResultPayload as Record<string, unknown> | null,
+        gatewayPort,
+      });
 
       await ctx.onLog(
         "stdout",
@@ -1362,7 +1823,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ...(model ? { model } : {}),
         ...(usage ? { usage } : {}),
         ...(costUsd > 0 ? { costUsd } : {}),
-        resultJson: asRecord(latestResultPayload),
+        sessionId: runMetadata.sessionKey,
+        sessionParams: runMetadata,
+        sessionDisplayId: runMetadata.sessionKey,
+        resultJson: enrichResultJson(asRecord(latestResultPayload), runMetadata),
         ...(runtimeServices.length > 0 ? { runtimeServices } : {}),
         ...(summary ? { summary } : {}),
       };
@@ -1408,11 +1872,34 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         );
       }
 
+      const retryReason =
+        gatewayRestartRetryCount < GATEWAY_RESTART_RETRY_BACKOFF_MS.length
+          ? getGatewayRestartRetryReason({
+              message,
+              err,
+              restartWindowActive: restartWindowActive || sawSuccessfulGatewayConnect,
+            })
+          : null;
+      if (retryReason) {
+        restartWindowActive = true;
+        await waitForGatewayRestartRetry(ctx, gatewayRestartRetryCount, retryReason, message);
+        gatewayRestartRetryCount += 1;
+        continue;
+      }
+
       const detailedMessage = pairingRequired
         ? `${message}. Approve the pending device in OpenClaw (for example: openclaw devices approve --latest --url <gateway-ws-url> --token <gateway-token>) and retry. Ensure this agent has a persisted adapterConfig.devicePrivateKeyPem so approvals are reused.`
         : message;
 
       await ctx.onLog("stderr", `[openclaw-gateway] request failed: ${detailedMessage}\n`);
+      const runMetadata = extractOpenClawRunMetadata({
+        ctx,
+        gatewayCode,
+        sessionKey,
+        acceptedPayload: asRecord(latestResultPayload),
+        latestPayload: asRecord(latestResultPayload),
+        gatewayPort,
+      });
 
       return {
         exitCode: 1,
@@ -1424,7 +1911,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           : pairingRequired
             ? "openclaw_gateway_pairing_required"
             : "openclaw_gateway_request_failed",
-        resultJson: asRecord(latestResultPayload),
+        sessionId: sessionKey,
+        sessionParams: runMetadata,
+        sessionDisplayId: sessionKey,
+        resultJson: enrichResultJson(asRecord(latestResultPayload), runMetadata),
       };
     } finally {
       client.close();

@@ -40,6 +40,7 @@ The adapter supports the same session routing model as HTTP OpenClaw mode:
 
 - `sessionKeyStrategy=issue|fixed|run`
 - `sessionKey` is used when strategy is `fixed`
+- `gatewayCode` scopes the resolved session key so `dev` and `infra` gateways do not share sessions
 
 Resolved session key is sent as `agent.sessionKey`.
 
@@ -62,11 +63,37 @@ The agent request is built as:
 
 If `agent.wait` returns `timeout`, adapter returns `openclaw_gateway_wait_timeout`.
 
+The adapter treats gateway restart-window failures as transient and retries with
+bounded backoff (`2s`, `5s`, `10s`, `20s`, `45s`) when it sees:
+
+- `GatewayDrainingError` / restart drain responses
+- websocket close `1012` / service restart
+- `ECONNREFUSED` / `ECONNRESET` after a restart signal or prior successful connect
+
+Provider/model failures, auth failures, and non-restart errors are not retried.
+
+The adapter also persists surfaced OpenClaw run metadata in `sessionParams` and `resultJson` when the gateway reports it:
+
+- `gatewayCode`
+- `gatewayProfile`
+- `gatewayPort`
+- `provider`
+- `model`
+- `authProfileId`
+- `fallbackDepth`
+- `fallbackReason`
+- `queueWaitMs`
+- `cooldownReason`
+- `sessionKey`
+- `runId`
+- `companyId`
+
 ## Log Format
 
 Structured gateway event logs use:
 
 - `[openclaw-gateway] ...` for lifecycle/system logs
 - `[openclaw-gateway:event] run=<id> stream=<stream> data=<json>` for `event agent` frames
+- terminal wait/agent failures emit `stream=terminal` frames so parsers can surface the terminal event code and metadata
 
 UI/CLI parsers consume these lines to render transcript updates.
