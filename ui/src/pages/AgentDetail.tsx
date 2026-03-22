@@ -241,6 +241,17 @@ function asNonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function isSkippedHeartbeatInvoke(
+  value: unknown,
+): value is { status: "skipped" } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    (value as { status?: unknown }).status === "skipped"
+  );
+}
+
 function parseStoredLogContent(content: string): RunLogChunk[] {
   const parsed: RunLogChunk[] = [];
   for (const line of content.split("\n")) {
@@ -609,6 +620,11 @@ export function AgentDetail() {
       }
     },
     onSuccess: (data, action) => {
+      if (action === "invoke" && isSkippedHeartbeatInvoke(data)) {
+        setActionError("Run Heartbeat was skipped because the agent is not configured for on-demand wakes.");
+        return;
+      }
+
       setActionError(null);
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(routeAgentRef) });
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentLookupRef) });

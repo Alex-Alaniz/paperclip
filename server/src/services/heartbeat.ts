@@ -27,7 +27,11 @@ import { parseObject, asBoolean, asNumber, appendWithCap, MAX_EXCERPT_BYTES } fr
 import { costService } from "./costs.js";
 import { budgetService, type BudgetEnforcementScope } from "./budgets.js";
 import { secretService } from "./secrets.js";
-import { resolveDefaultAgentWorkspaceDir, resolveManagedProjectWorkspaceDir } from "../home-paths.js";
+import {
+  resolveDefaultAgentWorkspaceDir,
+  resolveHomeAwarePath,
+  resolveManagedProjectWorkspaceDir,
+} from "../home-paths.js";
 import { summarizeHeartbeatRunResultJson } from "./heartbeat-run-summary.js";
 import {
   buildWorkspaceReadyComment,
@@ -232,10 +236,13 @@ export type ResolvedWorkspaceForRun = {
   repoUrl: string | null;
   repoRef: string | null;
   workspaceHints: Array<{
+    id: string;
     workspaceId: string;
     cwd: string | null;
     repoUrl: string | null;
     repoRef: string | null;
+    name?: string | null;
+    source?: "project_workspace" | "runtime_config";
   }>;
   warnings: string[];
 };
@@ -256,6 +263,93 @@ export function prioritizeProjectWorkspaceCandidatesForRun<T extends ProjectWork
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function normalizeWorkspaceHintId(value: unknown, fallback: string) {
+  return readNonEmptyString(value) ?? fallback;
+}
+
+function normalizeWorkspaceHintCwd(value: unknown) {
+  const raw = readNonEmptyString(value);
+  return raw ? resolveHomeAwarePath(raw) : null;
+}
+
+function dedupeWorkspaceHintKey(input: {
+  cwd: string | null;
+  repoUrl: string | null;
+  repoRef: string | null;
+}) {
+  return JSON.stringify({
+    cwd: input.cwd ? resolveHomeAwarePath(input.cwd) : null,
+    repoUrl: input.repoUrl ?? null,
+    repoRef: input.repoRef ?? null,
+  });
+}
+
+export function normalizeConfiguredWorkspaceHints(raw: unknown): ResolvedWorkspaceForRun["workspaceHints"] {
+  if (!Array.isArray(raw)) return [];
+
+  const hints: ResolvedWorkspaceForRun["workspaceHints"] = [];
+  const seen = new Set<string>();
+
+  for (const [index, entry] of raw.entries()) {
+    const fallbackId = `runtime-extra-${index + 1}`;
+    let hint: ResolvedWorkspaceForRun["workspaceHints"][number] | null = null;
+
+    if (typeof entry === "string") {
+      const cwd = normalizeWorkspaceHintCwd(entry);
+      if (!cwd) continue;
+      hint = {
+        id: fallbackId,
+        workspaceId: fallbackId,
+        cwd,
+        repoUrl: null,
+        repoRef: null,
+        source: "runtime_config",
+      };
+    } else if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+      const record = entry as Record<string, unknown>;
+      const cwd = normalizeWorkspaceHintCwd(record.cwd ?? record.path);
+      const repoUrl = readNonEmptyString(record.repoUrl);
+      const repoRef = readNonEmptyString(record.repoRef);
+      if (!cwd && !repoUrl) continue;
+      const id = normalizeWorkspaceHintId(record.workspaceId ?? record.id, fallbackId);
+      hint = {
+        id,
+        workspaceId: id,
+        cwd,
+        repoUrl,
+        repoRef,
+        ...(readNonEmptyString(record.name) ? { name: readNonEmptyString(record.name) } : {}),
+        source: "runtime_config",
+      };
+    }
+
+    if (!hint) continue;
+    const dedupeKey = dedupeWorkspaceHintKey(hint);
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    hints.push(hint);
+  }
+
+  return hints;
+}
+
+export function mergeWorkspaceHints(
+  primary: ResolvedWorkspaceForRun["workspaceHints"],
+  secondary: ResolvedWorkspaceForRun["workspaceHints"],
+): ResolvedWorkspaceForRun["workspaceHints"] {
+  const merged: ResolvedWorkspaceForRun["workspaceHints"] = [];
+  const seen = new Set<string>();
+
+  for (const hint of [...primary, ...secondary]) {
+    const dedupeKey = dedupeWorkspaceHintKey(hint);
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    merged.push(hint);
+  }
+
+  return merged;
 }
 
 function normalizeLedgerBillingType(value: unknown): BillingType {
@@ -953,6 +1047,7 @@ export function heartbeatService(db: Db) {
     previousSessionParams: Record<string, unknown> | null,
     opts?: { useProjectWorkspace?: boolean | null },
   ): Promise<ResolvedWorkspaceForRun> {
+    const runtimeConfig = parseObject(agent.runtimeConfig);
     const issueId = readNonEmptyString(context.issueId);
     const contextProjectId = readNonEmptyString(context.projectId);
     const contextProjectWorkspaceId = readNonEmptyString(context.projectWorkspaceId);
@@ -990,12 +1085,20 @@ export function heartbeatService(db: Db) {
       preferredProjectWorkspaceId,
     );
 
-    const workspaceHints = projectWorkspaceRows.map((workspace) => ({
+    const projectWorkspaceHints = projectWorkspaceRows.map((workspace) => ({
+      id: workspace.id,
       workspaceId: workspace.id,
       cwd: readNonEmptyString(workspace.cwd),
       repoUrl: readNonEmptyString(workspace.repoUrl),
       repoRef: readNonEmptyString(workspace.repoRef),
+      name: readNonEmptyString(workspace.name),
+      source: "project_workspace" as const,
     }));
+    const runtimeWorkspaceHints = mergeWorkspaceHints(
+      normalizeConfiguredWorkspaceHints(runtimeConfig.workspaceHints),
+      normalizeConfiguredWorkspaceHints(runtimeConfig.extraWorkspaces),
+    );
+    const workspaceHints = mergeWorkspaceHints(projectWorkspaceHints, runtimeWorkspaceHints);
 
     if (projectWorkspaceRows.length > 0) {
       const preferredWorkspace = preferredProjectWorkspaceId
@@ -1333,7 +1436,8 @@ export function heartbeatService(db: Db) {
     return {
       enabled: asBoolean(heartbeat.enabled, true),
       intervalSec: Math.max(0, asNumber(heartbeat.intervalSec, 0)),
-      wakeOnDemand: asBoolean(heartbeat.wakeOnDemand ?? heartbeat.wakeOnAssignment ?? heartbeat.wakeOnOnDemand ?? heartbeat.wakeOnAutomation, true),
+      intervalSecLocked: asBoolean(heartbeat.intervalSecLocked, false),
+      wakeOnDemand: asBoolean(heartbeat.wakeOnDemand ?? heartbeat.wakeOnOnDemand, true),
       maxConcurrentRuns: normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns),
     };
   }
@@ -1582,12 +1686,49 @@ export function heartbeatService(db: Db) {
         .select()
         .from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")))
-        .orderBy(asc(heartbeatRuns.createdAt))
-        .limit(availableSlots);
+        .orderBy(asc(heartbeatRuns.createdAt));
       if (queuedRuns.length === 0) return [];
 
+      const isManualOnDemandRun = (run: (typeof queuedRuns)[number]) =>
+        run.invocationSource === "on_demand" && run.triggerDetail === "manual";
+      const manualQueuedRuns = queuedRuns.filter(isManualOnDemandRun);
+      const automatedQueuedRuns = queuedRuns.filter((run) => !isManualOnDemandRun(run));
+
+      const MIN_RUN_COOLDOWN_SEC = 60;
+      const cooldownSec =
+        policy.intervalSec > 0
+          ? Math.min(policy.intervalSec, MIN_RUN_COOLDOWN_SEC)
+          : MIN_RUN_COOLDOWN_SEC;
+
+      const [lastFinishedRow] = await db
+        .select({ finishedAt: heartbeatRuns.finishedAt })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.agentId, agentId),
+            sql`${heartbeatRuns.status} <> 'queued'`,
+          ),
+        )
+        .orderBy(desc(heartbeatRuns.finishedAt))
+        .limit(1);
+
+      const lastFinishedAt = lastFinishedRow?.finishedAt ?? null;
+      const automatedRunsCoolingDown =
+        lastFinishedAt !== null &&
+        (Date.now() - lastFinishedAt.getTime()) / 1000 < cooldownSec;
+
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
-      for (const queuedRun of queuedRuns) {
+      const runsToClaim = [
+        ...manualQueuedRuns.slice(0, availableSlots),
+        ...(!automatedRunsCoolingDown
+          ? automatedQueuedRuns.slice(0, Math.max(0, availableSlots - manualQueuedRuns.length))
+          : []),
+      ];
+      if (runsToClaim.length === 0) {
+        return []; // Leave automated runs for the next heartbeat tick when cooldown is active
+      }
+
+      for (const queuedRun of runsToClaim) {
         const claimed = await claimQueuedRun(queuedRun);
         if (claimed) claimedRuns.push(claimed);
       }
@@ -2130,10 +2271,11 @@ export function heartbeatService(db: Db) {
       };
 
       const adapter = getServerAdapter(agent.adapterType);
-      const authToken = adapter.supportsLocalAgentJwt
-        ? createLocalAgentJwt(agent.id, agent.companyId, agent.adapterType, run.id)
-        : null;
-      if (adapter.supportsLocalAgentJwt && !authToken) {
+      const localAgentJwt =
+        adapter.supportsLocalAgentJwt || adapter.supportsPaperclipApiJwt
+          ? createLocalAgentJwt(agent.id, agent.companyId, agent.adapterType, run.id)
+          : null;
+      if ((adapter.supportsLocalAgentJwt || adapter.supportsPaperclipApiJwt) && !localAgentJwt) {
         logger.warn(
           {
             companyId: agent.companyId,
@@ -2152,7 +2294,8 @@ export function heartbeatService(db: Db) {
         context,
         onLog,
         onMeta: onAdapterMeta,
-        authToken: authToken ?? undefined,
+        authToken: adapter.supportsLocalAgentJwt ? localAgentJwt ?? undefined : undefined,
+        paperclipApiAuthToken: adapter.supportsPaperclipApiJwt ? localAgentJwt ?? undefined : undefined,
       });
       const adapterManagedRuntimeServices = adapterResult.runtimeServices
         ? await persistAdapterManagedRuntimeServices({
@@ -3413,6 +3556,13 @@ export function heartbeatService(db: Db) {
       let enqueued = 0;
       let skipped = 0;
 
+      // Collect eligible agents, then shuffle to prevent thundering herd when
+      // multiple agents' intervals expire on the same tick (e.g. after a
+      // gateway outage).  Combined with the per-agent cooldown in
+      // startNextQueuedRunForAgent this spreads concurrent wakeups across
+      // multiple ticks.
+      const eligible: Array<{ agent: typeof allAgents[number]; policy: ReturnType<typeof parseHeartbeatPolicy> }> = [];
+
       for (const agent of allAgents) {
         if (agent.status === "paused" || agent.status === "terminated" || agent.status === "pending_approval") continue;
         const policy = parseHeartbeatPolicy(agent);
@@ -3422,6 +3572,26 @@ export function heartbeatService(db: Db) {
         const baseline = new Date(agent.lastHeartbeatAt ?? agent.createdAt).getTime();
         const elapsedMs = now.getTime() - baseline;
         if (elapsedMs < policy.intervalSec * 1000) continue;
+
+        eligible.push({ agent, policy });
+      }
+
+      // Fisher-Yates shuffle so no deterministic ordering bias
+      for (let i = eligible.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [eligible[i], eligible[j]] = [eligible[j]!, eligible[i]!];
+      }
+
+      // Cap how many agents we enqueue per tick to avoid bursting the
+      // provider API when many intervals expire simultaneously.
+      const MAX_ENQUEUE_PER_TICK = 3;
+      let enqueuedThisTick = 0;
+
+      for (const { agent } of eligible) {
+        if (enqueuedThisTick >= MAX_ENQUEUE_PER_TICK) {
+          skipped += 1;
+          continue; // Remaining agents will fire on the next tick
+        }
 
         const run = await enqueueWakeup(agent.id, {
           source: "timer",
@@ -3435,8 +3605,12 @@ export function heartbeatService(db: Db) {
             now: now.toISOString(),
           },
         });
-        if (run) enqueued += 1;
-        else skipped += 1;
+        if (run) {
+          enqueued += 1;
+          enqueuedThisTick += 1;
+        } else {
+          skipped += 1;
+        }
       }
 
       return { checked, enqueued, skipped };

@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { agents } from "@paperclipai/db";
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
+import os from "node:os";
+import path from "node:path";
 import {
   formatRuntimeWorkspaceWarningLog,
+  mergeWorkspaceHints,
+  normalizeConfiguredWorkspaceHints,
   prioritizeProjectWorkspaceCandidatesForRun,
   parseSessionCompactionPolicy,
   resolveRuntimeSessionParamsForWorkspace,
@@ -188,6 +192,93 @@ describe("formatRuntimeWorkspaceWarningLog", () => {
       stream: "stdout",
       chunk: "[paperclip] Using fallback workspace\n",
     });
+  });
+});
+
+describe("normalizeConfiguredWorkspaceHints", () => {
+  it("expands home-aware workspace paths from runtime config", () => {
+    expect(
+      normalizeConfiguredWorkspaceHints([
+        "~/claude-cto",
+        {
+          id: "observability",
+          cwd: "~/claude-cto/observability",
+          name: "Observability",
+        },
+      ]),
+    ).toEqual([
+      {
+        id: "runtime-extra-1",
+        workspaceId: "runtime-extra-1",
+        cwd: path.resolve(os.homedir(), "claude-cto"),
+        repoUrl: null,
+        repoRef: null,
+        source: "runtime_config",
+      },
+      {
+        id: "observability",
+        workspaceId: "observability",
+        cwd: path.resolve(os.homedir(), "claude-cto/observability"),
+        repoUrl: null,
+        repoRef: null,
+        name: "Observability",
+        source: "runtime_config",
+      },
+    ]);
+  });
+});
+
+describe("mergeWorkspaceHints", () => {
+  it("dedupes runtime-config workspace hints that point at an existing project workspace path", () => {
+    expect(
+      mergeWorkspaceHints(
+        [
+          {
+            id: "workspace-1",
+            workspaceId: "workspace-1",
+            cwd: "/Users/alexalaniz/claude-cto",
+            repoUrl: null,
+            repoRef: null,
+            source: "project_workspace",
+          },
+        ],
+        [
+          {
+            id: "runtime-extra-1",
+            workspaceId: "runtime-extra-1",
+            cwd: "/Users/alexalaniz/claude-cto",
+            repoUrl: null,
+            repoRef: null,
+            source: "runtime_config",
+          },
+          {
+            id: "runtime-extra-2",
+            workspaceId: "runtime-extra-2",
+            cwd: "/Users/alexalaniz/claude-cto/observability",
+            repoUrl: null,
+            repoRef: null,
+            source: "runtime_config",
+          },
+        ],
+      ),
+    ).toEqual([
+      {
+        id: "workspace-1",
+        workspaceId: "workspace-1",
+        cwd: "/Users/alexalaniz/claude-cto",
+        repoUrl: null,
+        repoRef: null,
+        source: "project_workspace",
+      },
+      {
+        id: "runtime-extra-2",
+        workspaceId: "runtime-extra-2",
+        cwd: "/Users/alexalaniz/claude-cto/observability",
+        repoUrl: null,
+        repoRef: null,
+        source: "runtime_config",
+      },
+    ]);
   });
 });
 

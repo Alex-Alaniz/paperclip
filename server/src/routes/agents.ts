@@ -1096,6 +1096,21 @@ export function agentRoutes(db: Db) {
     }
 
     const patchData = { ...(req.body as Record<string, unknown>) };
+
+    // Guard: when heartbeat.intervalSecLocked is true, strip intervalSec changes
+    // from incoming patches to prevent external re-registration from overwriting.
+    if (Object.prototype.hasOwnProperty.call(patchData, "runtimeConfig")) {
+      const patchRc = asRecord(patchData.runtimeConfig);
+      const patchHb = asRecord(patchRc?.heartbeat);
+      if (patchHb && patchHb.intervalSec !== undefined) {
+        const existingRc = asRecord(existing.runtimeConfig) ?? {};
+        const existingHb = asRecord(existingRc.heartbeat) ?? {};
+        if (existingHb.intervalSecLocked === true) {
+          delete patchHb.intervalSec;
+        }
+      }
+    }
+
     if (Object.prototype.hasOwnProperty.call(patchData, "adapterConfig")) {
       const adapterConfig = asRecord(patchData.adapterConfig);
       if (!adapterConfig) {
