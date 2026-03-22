@@ -102,6 +102,8 @@ export function sanitizeRuntimeServiceBaseEnv(baseEnv: NodeJS.ProcessEnv): NodeJ
     }
   }
   delete env.DATABASE_URL;
+  delete env.HOST;
+  delete env.PORT;
   return env;
 }
 
@@ -862,6 +864,7 @@ function buildTemplateData(input: {
   agent: ExecutionWorkspaceAgentRef;
   issue: ExecutionWorkspaceIssueRef | null;
   adapterEnv: Record<string, string>;
+  host: string | null;
   port: number | null;
 }) {
   return {
@@ -882,6 +885,7 @@ function buildTemplateData(input: {
       id: input.agent.id,
       name: input.agent.name,
     },
+    host: input.host ?? "",
     port: input.port ?? "",
   };
 }
@@ -1100,12 +1104,14 @@ async function startLocalRuntimeService(input: {
   const serviceCwdTemplate = asString(input.service.cwd, ".");
   const portConfig = parseObject(input.service.port);
   const port = asString(portConfig.type, "") === "auto" ? await allocatePort() : null;
+  const bindHost = asString(portConfig.host, port ? "127.0.0.1" : "").trim() || null;
   const envConfig = parseObject(input.service.env);
   const templateData = buildTemplateData({
     workspace: input.workspace,
     agent: input.agent,
     issue: input.issue,
     adapterEnv: input.adapterEnv,
+    host: bindHost,
     port,
   });
   const serviceCwd = resolveConfiguredPath(renderTemplate(serviceCwdTemplate, templateData), input.workspace.cwd);
@@ -1121,6 +1127,12 @@ async function startLocalRuntimeService(input: {
   if (port) {
     const portEnvKey = asString(portConfig.envKey, "PORT");
     env[portEnvKey] = String(port);
+  }
+  if (bindHost) {
+    const hostEnvKey = asString(portConfig.hostEnvKey, "HOST");
+    if (!env[hostEnvKey]) {
+      env[hostEnvKey] = bindHost;
+    }
   }
   const shell = process.env.SHELL?.trim() || "/bin/sh";
   const child = spawn(shell, ["-lc", command], {

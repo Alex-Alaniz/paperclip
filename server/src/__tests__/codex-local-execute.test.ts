@@ -13,6 +13,8 @@ const payload = {
   argv: process.argv.slice(2),
   prompt: fs.readFileSync(0, "utf8"),
   codexHome: process.env.CODEX_HOME || null,
+  host: process.env.HOST || null,
+  port: process.env.PORT || null,
   paperclipEnvKeys: Object.keys(process.env)
     .filter((key) => key.startsWith("PAPERCLIP_"))
     .sort(),
@@ -32,6 +34,8 @@ type CapturePayload = {
   argv: string[];
   prompt: string;
   codexHome: string | null;
+  host: string | null;
+  port: string | null;
   paperclipEnvKeys: string[];
 };
 
@@ -222,6 +226,63 @@ describe("codex execute", () => {
       else process.env.PAPERCLIP_IN_WORKTREE = previousPaperclipInWorktree;
       if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = previousCodexHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not leak inherited HOST or PORT into the child Codex process", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-execute-bind-env-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "codex");
+    const capturePath = path.join(root, "capture.json");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeFakeCodexCommand(commandPath);
+
+    const previousHost = process.env.HOST;
+    const previousPort = process.env.PORT;
+    process.env.HOST = "0.0.0.0";
+    process.env.PORT = "3100";
+
+    try {
+      const result = await execute({
+        runId: "run-bind-env",
+        agent: {
+          id: "agent-1",
+          companyId: "company-1",
+          name: "Codex Coder",
+          adapterType: "codex_local",
+          adapterConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          env: {
+            PAPERCLIP_TEST_CAPTURE_PATH: capturePath,
+          },
+          promptTemplate: "Follow the paperclip heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as CapturePayload;
+      expect(capture.host).toBeNull();
+      expect(capture.port).toBeNull();
+    } finally {
+      if (previousHost === undefined) delete process.env.HOST;
+      else process.env.HOST = previousHost;
+      if (previousPort === undefined) delete process.env.PORT;
+      else process.env.PORT = previousPort;
       await fs.rm(root, { recursive: true, force: true });
     }
   });

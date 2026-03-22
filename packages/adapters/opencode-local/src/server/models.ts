@@ -3,7 +3,7 @@ import os from "node:os";
 import type { AdapterModel } from "@paperclipai/adapter-utils";
 import {
   asString,
-  ensurePathInEnv,
+  buildAgentProcessEnv,
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
 
@@ -120,7 +120,10 @@ export async function discoverOpenCodeModels(input: {
     // /etc/passwd entry (e.g. `docker run --user 1234` with a minimal
     // image). Fall back to process.env.HOME.
   }
-  const runtimeEnv = normalizeEnv(ensurePathInEnv({ ...process.env, ...env, ...(resolvedHome ? { HOME: resolvedHome } : {}) }));
+  const runtimeEnv = buildAgentProcessEnv({
+    ...env,
+    ...(resolvedHome ? { HOME: resolvedHome } : {}),
+  });
 
   const result = await runChildProcess(
     `opencode-models-${Date.now()}-${Math.random().toString(16).slice(2)}`,

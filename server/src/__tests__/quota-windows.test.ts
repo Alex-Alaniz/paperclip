@@ -10,6 +10,7 @@ import {
   fetchClaudeQuota,
   parseClaudeCliUsageText,
   readClaudeToken,
+  readClaudeUsageSync,
   claudeConfigDir,
 } from "@paperclipai/adapter-claude-local/server";
 
@@ -286,6 +287,58 @@ describe("readClaudeToken", () => {
     process.env.CLAUDE_CONFIG_DIR = tmpDir;
     const token = await readClaudeToken();
     expect(token).toBe("dotfile-token");
+    await import("node:fs/promises").then((fs) => fs.rm(tmpDir, { recursive: true }));
+  });
+});
+
+describe("readClaudeUsageSync", () => {
+  const savedEnv = process.env.CLAUDE_CONFIG_DIR;
+
+  afterEach(() => {
+    if (savedEnv === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = savedEnv;
+    }
+  });
+
+  it("returns null when usage-sync.json does not exist", async () => {
+    process.env.CLAUDE_CONFIG_DIR = "/tmp/__no_such_paperclip_dir__";
+    await expect(readClaudeUsageSync()).resolves.toBe(null);
+  });
+
+  it("parses synced Claude usage windows from usage-sync.json", async () => {
+    const tmpDir = path.join(os.tmpdir(), `paperclip-test-claude-sync-${Date.now()}`);
+    await import("node:fs/promises").then((fs) =>
+      fs.mkdir(tmpDir, { recursive: true }).then(() =>
+        fs.writeFile(
+          path.join(tmpDir, "usage-sync.json"),
+          JSON.stringify({
+            window_pct: 12,
+            window_resets: "11:00pm",
+            weekly_pct: 34,
+            weekly_resets: "Mar 23 at 1:59pm",
+          }),
+        ),
+      ),
+    );
+    process.env.CLAUDE_CONFIG_DIR = tmpDir;
+    await expect(readClaudeUsageSync()).resolves.toEqual([
+      {
+        label: "Current session",
+        usedPercent: 12,
+        resetsAt: null,
+        valueLabel: null,
+        detail: "Resets 11:00pm",
+      },
+      {
+        label: "Current week (all models)",
+        usedPercent: 34,
+        resetsAt: null,
+        valueLabel: null,
+        detail: "Resets Mar 23 at 1:59pm",
+      },
+    ]);
     await import("node:fs/promises").then((fs) => fs.rm(tmpDir, { recursive: true }));
   });
 });

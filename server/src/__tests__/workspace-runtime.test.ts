@@ -18,6 +18,7 @@ import type { WorkspaceOperationRecorder } from "../services/workspace-operation
 
 const execFileAsync = promisify(execFile);
 const leasedRunIds = new Set<string>();
+const ORIGINAL_HOST = process.env.HOST;
 
 async function runGit(cwd: string, args: string[]) {
   await execFileAsync("git", args, { cwd });
@@ -125,6 +126,8 @@ afterEach(async () => {
   delete process.env.PAPERCLIP_HOME;
   delete process.env.PAPERCLIP_INSTANCE_ID;
   delete process.env.DATABASE_URL;
+  if (ORIGINAL_HOST === undefined) delete process.env.HOST;
+  else process.env.HOST = ORIGINAL_HOST;
 });
 
 describe("realizeExecutionWorkspace", () => {
@@ -696,6 +699,7 @@ describe("ensureRuntimeServicesForRun", () => {
           "paperclipInstanceId: process.env.PAPERCLIP_INSTANCE_ID ?? null,",
           "databaseUrl: process.env.DATABASE_URL ?? null,",
           "customEnv: process.env.RUNTIME_CUSTOM_ENV ?? null,",
+          "host: process.env.HOST ?? null,",
           "port: process.env.PORT ?? null,",
           "}));",
           "require('node:http').createServer((req, res) => res.end('ok')).listen(Number(process.env.PORT), '127.0.0.1');",
@@ -707,6 +711,7 @@ describe("ensureRuntimeServicesForRun", () => {
     process.env.PAPERCLIP_HOME = "/tmp/base-paperclip-home";
     process.env.PAPERCLIP_INSTANCE_ID = "base-instance";
     process.env.DATABASE_URL = "postgres://shared-db.example.com/paperclip";
+    process.env.HOST = "0.0.0.0";
 
     const runId = "run-env";
     leasedRunIds.add(runId);
@@ -755,6 +760,7 @@ describe("ensureRuntimeServicesForRun", () => {
     expect(captured.paperclipInstanceId).toBeNull();
     expect(captured.databaseUrl).toBeNull();
     expect(captured.customEnv).toBe("from-adapter");
+    expect(captured.host).toBe("127.0.0.1");
     expect(captured.port).toMatch(/^\d+$/);
     expect(services[0]?.executionWorkspaceId).toBe("execution-workspace-1");
     expect(services[0]?.scopeType).toBe("execution_workspace");

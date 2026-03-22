@@ -8,6 +8,7 @@ import type { ProviderQuotaResult, QuotaWindow } from "@paperclipai/adapter-util
 const execFileAsync = promisify(execFile);
 
 const CLAUDE_USAGE_SOURCE_OAUTH = "anthropic-oauth";
+const CLAUDE_USAGE_SOURCE_SYNC = "claude-sync";
 const CLAUDE_USAGE_SOURCE_CLI = "claude-cli";
 
 export function claudeConfigDir(): string {
@@ -112,6 +113,14 @@ interface ClaudeAuthStatus {
   subscriptionType: string | null;
 }
 
+interface ClaudeUsageSyncFile {
+  window_pct?: number | null;
+  window_resets?: string | null;
+  weekly_pct?: number | null;
+  weekly_resets?: string | null;
+  source?: string | null;
+}
+
 export async function readClaudeAuthStatus(): Promise<ClaudeAuthStatus | null> {
   try {
     const { stdout } = await execFileAsync("claude", ["auth", "status"], {
@@ -144,6 +153,58 @@ export async function readClaudeToken(): Promise<string | null> {
     if (token) return token;
   }
   return null;
+}
+
+function normalizePercent(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Math.min(100, Math.max(0, Math.round(value)));
+}
+
+function formatResetDetail(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.trim().length === 0) return null;
+  return `Resets ${raw.trim()}`;
+}
+
+export async function readClaudeUsageSync(): Promise<QuotaWindow[] | null> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(path.join(claudeConfigDir(), "usage-sync.json"), "utf8");
+  } catch {
+    return null;
+  }
+
+  let parsed: ClaudeUsageSyncFile;
+  try {
+    parsed = JSON.parse(raw) as ClaudeUsageSyncFile;
+  } catch {
+    return null;
+  }
+
+  const windows: QuotaWindow[] = [];
+  const sessionPercent = normalizePercent(parsed.window_pct);
+  const weeklyPercent = normalizePercent(parsed.weekly_pct);
+
+  if (sessionPercent != null || formatResetDetail(parsed.window_resets) != null) {
+    windows.push({
+      label: "Current session",
+      usedPercent: sessionPercent,
+      resetsAt: null,
+      valueLabel: null,
+      detail: formatResetDetail(parsed.window_resets),
+    });
+  }
+
+  if (weeklyPercent != null || formatResetDetail(parsed.weekly_resets) != null) {
+    windows.push({
+      label: "Current week (all models)",
+      usedPercent: weeklyPercent,
+      resetsAt: null,
+      valueLabel: null,
+      detail: formatResetDetail(parsed.weekly_resets),
+    });
+  }
+
+  return windows.length > 0 ? windows : null;
 }
 
 interface AnthropicUsageWindow {
@@ -492,11 +553,18 @@ export async function getQuotaWindows(): Promise<ProviderQuotaResult> {
     }
   }
 
-  try {
-    const windows = await fetchClaudeCliQuota();
-    return { provider: "anthropic", source: CLAUDE_USAGE_SOURCE_CLI, ok: true, windows };
-  } catch (error) {
-    errors.push(formatProviderError("Claude CLI /usage", error));
+  const syncedWindows = await readClaudeUsageSync();
+  if (syncedWindows) {
+    return { provider: "anthropic", source: CLAUDE_USAGE_SOURCE_SYNC, ok: true, windows: syncedWindows };
+  }
+
+  if (authStatus?.loggedIn) {
+    try {
+      const windows = await fetchClaudeCliQuota();
+      return { provider: "anthropic", source: CLAUDE_USAGE_SOURCE_CLI, ok: true, windows };
+    } catch (error) {
+      errors.push(formatProviderError("Claude CLI /usage", error));
+    }
   }
 
   if (hasNonEmptyProcessEnv("ANTHROPIC_API_KEY") && !authDescription) {

@@ -8,6 +8,7 @@ import {
   asNumber,
   asStringArray,
   parseObject,
+  buildAgentProcessEnv,
   buildPaperclipEnv,
   redactEnvForLogs,
   ensureAbsoluteDirectory,
@@ -254,11 +255,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   if (!hasExplicitApiKey && authToken) {
     env.PAPERCLIP_API_KEY = authToken;
   }
-  const effectiveEnv = Object.fromEntries(
-    Object.entries({ ...process.env, ...env }).filter(
-      (entry): entry is [string, string] => typeof entry[1] === "string",
-    ),
-  );
+  const effectiveEnv = buildAgentProcessEnv(env);
   const billingType = resolveCursorBillingType(effectiveEnv);
   const runtimeEnv = ensurePathInEnv(effectiveEnv);
   await ensureCommandResolvable(command, cwd, runtimeEnv);
