@@ -3,7 +3,7 @@ services:
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: paperclip
-      POSTGRES_PASSWORD: paperclip
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-paperclip}
       POSTGRES_DB: paperclip
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U paperclip -d paperclip"]
@@ -11,24 +11,31 @@ services:
       timeout: 5s
       retries: 30
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
 
   server:
     build: .
     ports:
-      - "3100:3100"
+      - "127.0.0.1:3101:3100"
     environment:
-      DATABASE_URL: postgres://paperclip:paperclip@db:5432/paperclip
+      DATABASE_URL: postgres://paperclip:${POSTGRES_PASSWORD:-paperclip}@db:5432/paperclip
       PORT: "3100"
+      HOME: "/Users/alexalaniz"
       SERVE_UI: "true"
       PAPERCLIP_DEPLOYMENT_MODE: "authenticated"
       PAPERCLIP_DEPLOYMENT_EXPOSURE: "private"
-      PAPERCLIP_PUBLIC_URL: "${PAPERCLIP_PUBLIC_URL:-http://localhost:3100}"
+      PAPERCLIP_PUBLIC_URL: "${PAPERCLIP_PUBLIC_URL:-http://localhost:3101}"
+      PAPERCLIP_ALLOWED_HOSTNAMES: "100.113.18.26,100.113.18.26:3101,100.113.18.26:3100,localhost,localhost:3101,alexs-mac-mini.tail08e251.ts.net,alexs-mac-mini.tail08e251.ts.net:3101"
       BETTER_AUTH_SECRET: "${BETTER_AUTH_SECRET:?BETTER_AUTH_SECRET must be set}"
     volumes:
       - paperclip-data:/paperclip
+      - /Users/alexalaniz/claude-cto:/Users/alexalaniz/claude-cto:ro
+      - /Users/alexalaniz/.claude:/Users/alexalaniz/.claude:ro
+      - /Users/alexalaniz/.claude.json:/Users/alexalaniz/.claude.json:ro
+      - /Users/alexalaniz/.openclaw:/Users/alexalaniz/.openclaw:ro
+      - /Users/alexalaniz/Code:/Users/alexalaniz/Code:ro
     depends_on:
       db:
         condition: service_healthy
