@@ -50,3 +50,8 @@ tests/release-smoke/test-results/
 tests/release-smoke/playwright-report/
 .superset/
 .claude/worktrees/
+.playwright-cli/
+/~/
+server/src/CLAUDE.md
+server/src/services/CLAUDE.md
+packages/adapters/openclaw-gateway/src/server/CLAUDE.md
