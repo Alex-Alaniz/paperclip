@@ -27,6 +27,15 @@ export { workspaceOperationService } from "./workspace-operations.js";
 export { workProductService } from "./work-products.js";
 export { logActivity, type LogActivityInput } from "./activity-log.js";
 export { notifyHireApproved, type NotifyHireApprovedInput } from "./hire-hook.js";
+export {
+  attemptVoiceAlert,
+  resetVoiceAlertDedupeState,
+  type VoiceAlertFallbackResult,
+  type VoiceAlertOutcome,
+  type VoiceAlertParams,
+  type VoiceAlertResult,
+  type VoiceAlertTelemetry,
+} from "./voice-alerts.js";
 export { publishLiveEvent, subscribeCompanyLiveEvents } from "./live-events.js";
 export { reconcilePersistedRuntimeServicesOnStartup } from "./workspace-runtime.js";
 export { createStorageServiceFromConfig, getStorageService } from "../storage/index.js";
