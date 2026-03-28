@@ -7,6 +7,8 @@ import type {
   CostByProviderModel,
   CostWindowSpendRow,
   FinanceEvent,
+  ProviderAccountSource,
+  ProviderQuotaProfile,
   QuotaWindow,
 } from "@paperclipai/shared";
 import { ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, Coins, DollarSign, ReceiptText } from "lucide-react";
@@ -23,6 +25,7 @@ import { Identity } from "../components/Identity";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { PageTabBar } from "../components/PageTabBar";
 import { ProviderQuotaCard } from "../components/ProviderQuotaCard";
+import { ProviderAccountSourcesCard } from "../components/ProviderAccountSourcesCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
@@ -241,15 +244,12 @@ export function Costs() {
       return { summary, byAgent, byProject, byAgentModel };
     },
     enabled: !!selectedCompanyId && customReady,
+    refetchInterval: 30_000,
+    staleTime: 5_000,
   });
 
   const { data: financeData, isLoading: financeLoading, error: financeError } = useQuery({
-    queryKey: [
-      queryKeys.financeSummary(companyId, from || undefined, to || undefined),
-      queryKeys.financeByBiller(companyId, from || undefined, to || undefined),
-      queryKeys.financeByKind(companyId, from || undefined, to || undefined),
-      queryKeys.financeEvents(companyId, from || undefined, to || undefined, 18),
-    ],
+    queryKey: ["finance-combined", companyId, from || undefined, to || undefined],
     queryFn: async () => {
       const [summary, byBiller, byKind, events] = await Promise.all([
         costsApi.financeSummary(companyId, from || undefined, to || undefined),
@@ -260,6 +260,8 @@ export function Costs() {
       return { summary, byBiller, byKind, events };
     },
     enabled: !!selectedCompanyId && customReady,
+    refetchInterval: 30_000,
+    staleTime: 5_000,
   });
 
   const [expandedAgents, setExpandedAgents] = useState<Set<string>>(new Set());
@@ -332,6 +334,30 @@ export function Costs() {
   const { data: quotaData, isLoading: quotaLoading } = useQuery({
     queryKey: queryKeys.usageQuotaWindows(companyId),
     queryFn: () => costsApi.quotaWindows(companyId),
+    enabled: !!selectedCompanyId && mainTab === "providers",
+    refetchInterval: 300_000,
+    staleTime: 60_000,
+  });
+
+  const {
+    data: quotaProfilesData,
+    isLoading: quotaProfilesLoading,
+    error: quotaProfilesError,
+  } = useQuery({
+    queryKey: queryKeys.usageQuotaProfiles(companyId),
+    queryFn: () => costsApi.quotaProfiles(companyId),
+    enabled: !!selectedCompanyId && mainTab === "providers",
+    refetchInterval: 300_000,
+    staleTime: 60_000,
+  });
+
+  const {
+    data: accountSourcesData,
+    isLoading: accountSourcesLoading,
+    error: accountSourcesError,
+  } = useQuery({
+    queryKey: queryKeys.providerAccountSources(companyId),
+    queryFn: () => costsApi.accountSources(companyId),
     enabled: !!selectedCompanyId && mainTab === "providers",
     refetchInterval: 300_000,
     staleTime: 60_000,
@@ -411,6 +437,48 @@ export function Costs() {
     return map;
   }, [quotaData]);
 
+  const quotaProfilesByProvider = useMemo(() => {
+    const map = new Map<string, ProviderQuotaProfile[]>();
+    for (const row of quotaProfilesData ?? []) {
+      const rows = map.get(row.provider) ?? [];
+      rows.push(row);
+      map.set(row.provider, rows);
+    }
+    for (const [provider, rows] of map) {
+      map.set(
+        provider,
+        rows
+          .slice()
+          .sort((a, b) => {
+            const emailCompare = (a.emailLabel ?? "").localeCompare(b.emailLabel ?? "");
+            if (emailCompare !== 0) return emailCompare;
+            return a.profileId.localeCompare(b.profileId);
+          }),
+      );
+    }
+    return map;
+  }, [quotaProfilesData]);
+
+  const accountSourcesByProvider = useMemo(() => {
+    const map = new Map<string, ProviderAccountSource[]>();
+    for (const row of accountSourcesData ?? []) {
+      const rows = map.get(row.provider) ?? [];
+      rows.push(row);
+      map.set(row.provider, rows);
+    }
+    for (const [provider, rows] of map) {
+      map.set(
+        provider,
+        rows.slice().sort((a, b) => {
+          const aTime = a.lastUsedAt ? Date.parse(a.lastUsedAt) : 0;
+          const bTime = b.lastUsedAt ? Date.parse(b.lastUsedAt) : 0;
+          return bTime - aTime;
+        }),
+      );
+    }
+    return map;
+  }, [accountSourcesData]);
+
   const deficitNotchByProvider = useMemo(() => {
     const map = new Map<string, boolean>();
     if (preset !== "mtd") return map;
@@ -434,7 +502,15 @@ export function Costs() {
     return map;
   }, [preset, spendData, byProvider]);
 
-  const providers = useMemo(() => Array.from(byProvider.keys()), [byProvider]);
+  const providers = useMemo(() => {
+    const providerSet = new Set<string>();
+    for (const provider of byProvider.keys()) providerSet.add(provider);
+    for (const provider of accountSourcesByProvider.keys()) providerSet.add(provider);
+    for (const provider of quotaProfilesByProvider.keys()) providerSet.add(provider);
+    for (const provider of quotaWindowsByProvider.keys()) providerSet.add(provider);
+    for (const provider of quotaErrorsByProvider.keys()) providerSet.add(provider);
+    return Array.from(providerSet).sort((a, b) => a.localeCompare(b));
+  }, [accountSourcesByProvider, byProvider, quotaErrorsByProvider, quotaProfilesByProvider, quotaWindowsByProvider]);
   const billers = useMemo(() => Array.from(byBiller.keys()), [byBiller]);
 
   const effectiveProvider =
@@ -450,7 +526,7 @@ export function Costs() {
   }, [effectiveBiller, activeBiller]);
 
   const providerTabItems = useMemo(() => {
-    const providerKeys = Array.from(byProvider.keys());
+    const providerKeys = providers;
     const allTokens = providerKeys.reduce(
       (sum, provider) => sum + (byProvider.get(provider)?.reduce((acc, row) => acc + row.inputTokens + row.cachedInputTokens + row.outputTokens, 0) ?? 0),
       0,
@@ -479,7 +555,7 @@ export function Costs() {
         label: <ProviderTabLabel provider={provider} rows={byProvider.get(provider) ?? []} />,
       })),
     ];
-  }, [byProvider]);
+  }, [byProvider, providers]);
 
   const billerTabItems = useMemo(() => {
     const billerKeys = Array.from(byBiller.keys());
@@ -949,6 +1025,14 @@ export function Costs() {
         </TabsContent>
 
         <TabsContent value="providers" className="mt-4 space-y-4">
+          {quotaProfilesError ? (
+            <Card>
+              <CardContent className="px-5 py-8 text-sm text-destructive">
+                {(quotaProfilesError as Error).message}
+              </CardContent>
+            </Card>
+          ) : null}
+
           {showCustomPrompt ? (
             <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p>
           ) : (
@@ -975,6 +1059,9 @@ export function Costs() {
                           quotaError={quotaErrorsByProvider.get(provider) ?? null}
                           quotaSource={quotaSourcesByProvider.get(provider) ?? null}
                           quotaLoading={quotaLoading}
+                          quotaProfiles={quotaProfilesByProvider.get(provider) ?? []}
+                          quotaProfilesLoading={quotaProfilesLoading}
+                          accountSources={accountSourcesByProvider.get(provider) ?? []}
                         />
                       ))}
                     </div>
@@ -995,10 +1082,29 @@ export function Costs() {
                       quotaError={quotaErrorsByProvider.get(provider) ?? null}
                       quotaSource={quotaSourcesByProvider.get(provider) ?? null}
                       quotaLoading={quotaLoading}
+                      quotaProfiles={quotaProfilesByProvider.get(provider) ?? []}
+                      quotaProfilesLoading={quotaProfilesLoading}
+                      accountSources={accountSourcesByProvider.get(provider) ?? []}
                     />
                   </TabsContent>
                 ))}
               </Tabs>
+
+              {accountSourcesLoading ? (
+                <Card>
+                  <CardContent className="px-5 py-8 text-sm text-muted-foreground">
+                    Loading account sources…
+                  </CardContent>
+                </Card>
+              ) : accountSourcesError ? (
+                <Card>
+                  <CardContent className="px-5 py-8 text-sm text-destructive">
+                    {(accountSourcesError as Error).message}
+                  </CardContent>
+                </Card>
+              ) : (
+                <ProviderAccountSourcesCard rows={accountSourcesData ?? []} />
+              )}
             </>
           )}
         </TabsContent>
